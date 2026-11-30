@@ -1,6 +1,6 @@
 import Stripe from "npm:stripe@14";
 import { createClient } from "npm:@supabase/supabase-js@2";
-import { onPaymentCompleted } from "../_shared/payments.ts";
+import { onPaymentCompleted, sendHeldFundsForNeeds } from "../_shared/payments.ts";
 
 const stripe = new Stripe(Deno.env.get("STRIPE_SECRET_KEY") ?? "", {
   // Pinned API version; newer than the SDK's bundled type
@@ -121,6 +121,15 @@ async function handleEvent(event: Stripe.Event) {
         onboarding_complete: !!(account.details_submitted && account.charges_enabled),
         last_webhook_at: new Date().toISOString(),
       }).eq("stripe_account_id", account.id);
+      // Setup just finished (even if they never came back to the app): send what was held for them
+      if (account.details_submitted && account.charges_enabled) {
+        const { data: owner } = await supabase.from("connected_accounts").select("user_id").eq("stripe_account_id", account.id).maybeSingle();
+        if (owner?.user_id) {
+          const { data: needs } = await supabase.from("needs").select("id").eq("user_id", owner.user_id);
+          const r = await sendHeldFundsForNeeds(supabase, (needs || []).map((n) => n.id), "auto_transfer_on_account_ready");
+          if (r.transferred) console.log(`[stripe-webhook] sent ${r.transferred} held donation(s), $${r.totalDollars}, to ${account.id}`);
+        }
+      }
       break;
     }
 

@@ -10,7 +10,7 @@ import { stripe, stripeMode, stripeKeyKind } from "../_shared/stripe.ts";
 
 // Payout accounts are per Stripe mode; only the ones matching the server key are usable
 const LIVEMODE = stripeKeyKind.endsWith("_live");
-import { onPaymentCompleted } from "../_shared/payments.ts";
+import { onPaymentCompleted, payoutAccountFor, sendHeldFundsForNeeds, reverseHeldTransfers, allocationsOf } from "../_shared/payments.ts";
 import { sendEmail, buttonEmail, emailEnabled } from "../_shared/email.ts";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
@@ -30,7 +30,8 @@ const SPOTTER_TIERS: Record<string, { name: string; amount: number }> = {
 };
 const MAX_ACTIVE_NEEDS = 4;
 const NEED_LIFETIME_MS = 14 * 24 * 60 * 60 * 1000;
-// Donations are held by the platform until the need's goal is met
+// Needs in these states let the owner request a payout. Donations themselves are no longer
+// held for the goal: they go to the recipient's Stripe account as soon as they can receive them.
 const PAYOUT_STATUSES = ["Goal Met", "Payout Requested", "Paid"];
 
 const corsHeaders = {
@@ -257,13 +258,18 @@ function pricing(amount: number, tip: number) {
 async function createPayment(opts: {
   ctx: Ctx; amount: number; tip: number; needId: string | null; needTitle: string; type: "contribution" | "spread";
   allocations: { needId: string; amount: number }[] | null; note: string; isAnonymous: boolean;
-  guestName: string; receiptEmail?: string | null; retryOf?: string;
+  guestName: string; receiptEmail?: string | null; retryOf?: string; recipientAccount?: string | null;
 }) {
   const { ctx, amount, tip, needId, type } = opts;
   const profile = ctx.uid ? await getProfile(ctx.uid) : null;
   const contributorName = profile?.name || opts.guestName || "Anonymous";
-  const { gross, stripeFee, grossCents } = pricing(amount, tip);
+  const { gross, stripeFee, grossCents, feeCents } = pricing(amount, tip);
   const paymentId = crypto.randomUUID();
+  // Destination charge: Stripe sends the donation straight to the recipient's account and
+  // only the tip (plus the Stripe fee it covers) stays with the platform.
+  // Without a ready account (spread, or owner mid-setup) the platform holds it briefly and
+  // sendHeldFunds transfers it as soon as the payment completes or the owner finishes setup.
+  let destination = type === "contribution" ? opts.recipientAccount || null : null;
 
   const metadata: Record<string, string> = {
     payment_id: paymentId,
@@ -277,13 +283,30 @@ async function createPayment(opts: {
   };
   if (opts.retryOf) metadata.retry_of = opts.retryOf;
 
-  const pi = await stripe("POST", "payment_intents", {
+  const createIntent = (dest: string | null) => stripe("POST", "payment_intents", {
     amount: grossCents,
     currency: "usd",
     automatic_payment_methods: { enabled: true },
     metadata,
+    ...(dest ? { transfer_data: { destination: dest }, application_fee_amount: feeCents, transfer_group: `payment_${paymentId}` } : {}),
     ...(opts.receiptEmail ? { receipt_email: opts.receiptEmail } : {}),
-  }, `pi-${paymentId}`);
+  }, dest ? `pi-${paymentId}` : `pi-${paymentId}-held`);
+
+  let pi: any;
+  try {
+    pi = await createIntent(destination);
+  } catch (err) {
+    if (!destination) throw err;
+    // The recipient's account can't take charges right now (restricted, disconnected...).
+    // Don't fail the donor: hold the donation and send it once their account is fixed.
+    console.warn(`[payment] destination ${destination} rejected, holding donation instead:`, (err as Error).message);
+    await db.from("error_logs").insert({
+      error_type: "payment", message: `destination charge rejected: ${(err as Error).message}`.slice(0, 1000),
+      user_id: null, metadata: { severity: "warning", source: "createPayment", need_id: needId, account: destination },
+    });
+    destination = null;
+    pi = await createIntent(null);
+  }
 
   const { error } = await db.from("payments").insert({
     id: paymentId,
@@ -299,8 +322,8 @@ async function createPayment(opts: {
     stripe_client_secret: pi.client_secret,
     status: "pending",
     mode: "stripe",
-    destination_charge: false,
-    connected_account_id: null,
+    destination_charge: !!destination,
+    connected_account_id: destination,
     note: opts.note,
     is_anonymous: opts.isAnonymous,
     need_title: opts.needTitle,
@@ -317,7 +340,7 @@ async function createPayment(opts: {
     paymentId,
     clientSecret: pi.client_secret,
     mode: "stripe",
-    destinationCharge: false,
+    destinationCharge: !!destination,
     tipAmount: tip,
     applicationFee: tip,
     recipientReceives: amount,
@@ -353,10 +376,7 @@ async function syncPayment(payment: any) {
 }
 
 async function reversePayment(p: any) {
-  const allocations: { needId: string; amount: number }[] = p.type === "spread"
-    ? (typeof p.spread_allocations === "string" ? JSON.parse(p.spread_allocations) : p.spread_allocations) || []
-    : p.need_id ? [{ needId: p.need_id, amount: Number(p.amount) }] : [];
-  for (const a of allocations) {
+  for (const a of allocationsOf(p)) {
     const { data: need } = await db.from("needs").select("user_id, raised_amount, contributor_count, status, goal_amount").eq("id", a.needId).maybeSingle();
     if (!need) continue;
     const raised = Math.max(money(Number(need.raised_amount) - Number(a.amount)), 0);
@@ -381,45 +401,9 @@ async function reversePayment(p: any) {
 // Stripe: payouts (platform-collected donations -> recipient's connected account)
 // ============================================================
 
-async function transferPendingFunds(uid: string, needIds: string[], accountId: string, reason: string) {
-  let transferred = 0, failed = 0, totalDollars = 0;
-  if (needIds.length === 0) return { transferred, failed, totalDollars };
-  const { data: eligible } = await db.from("needs").select("id").in("id", needIds).in("status", PAYOUT_STATUSES);
-  needIds = (eligible || []).map((n) => n.id);
-  if (needIds.length === 0) return { transferred, failed, totalDollars };
-
-  const { data: payments } = await db.from("payments")
-    .select("id, amount, need_id, stripe_payment_intent_id")
-    .in("need_id", needIds).eq("status", "completed").eq("destination_charge", false);
-
-  for (const payment of payments || []) {
-    const cents = Math.round(Number(payment.amount) * 100);
-    if (cents < 1) continue;
-
-    // Claim the payment so concurrent requests can't transfer it twice
-    const { data: claimed } = await db.from("payments").update({ status: "transferring" })
-      .eq("id", payment.id).eq("status", "completed").select("id");
-    if (!claimed?.length) continue;
-
-    try {
-      const pi = payment.stripe_payment_intent_id ? await stripe("GET", `payment_intents/${payment.stripe_payment_intent_id}`) : null;
-      await stripe("POST", "transfers", {
-        amount: cents,
-        currency: "usd",
-        destination: accountId,
-        ...(pi?.latest_charge ? { source_transaction: pi.latest_charge } : {}),
-        metadata: { payment_id: payment.id, need_id: payment.need_id, user_id: uid, type: reason },
-      }, `transfer-${payment.id}`);
-      await db.from("payments").update({ status: "transferred", connected_account_id: accountId }).eq("id", payment.id);
-      transferred++;
-      totalDollars += Number(payment.amount);
-    } catch (err) {
-      console.error(`[payout] transfer failed for ${payment.id}:`, (err as Error).message);
-      await db.from("payments").update({ status: "completed" }).eq("id", payment.id).eq("status", "transferring");
-      failed++;
-    }
-  }
-  return { transferred, failed, totalDollars: money(totalDollars) };
+// Sends everything held for these needs to their owners (see sendHeldFundsForNeeds)
+function transferPendingFunds(_uid: string, needIds: string[], _accountId: string, reason: string) {
+  return sendHeldFundsForNeeds(db, needIds, reason);
 }
 
 // Stripe's answer when an account id doesn't exist under (or isn't connected to) our platform key
@@ -490,7 +474,8 @@ async function stripeCheckout(action: string, body: any, ctx: Ctx): Promise<any>
       if (!need || need.verification_status !== "approved") throw new HttpError("Need not found");
       if (need.status !== "Collecting" || isExpired(need)) throw new HttpError("This need is no longer accepting contributions.");
       if (need.user_id && need.user_id === ctx.uid) throw new HttpError("You can't contribute to your own need.");
-      return await createPayment({ ctx, amount, tip, needId: need.id, needTitle: need.title, type: "contribution", allocations: null, note, isAnonymous, guestName, receiptEmail });
+      const recipientAccount = await payoutAccountFor(db, need.user_id);
+      return await createPayment({ ctx, amount, tip, needId: need.id, needTitle: need.title, type: "contribution", allocations: null, note, isAnonymous, guestName, receiptEmail, recipientAccount });
     }
 
     case "verify_payment": {
@@ -813,6 +798,8 @@ async function stripeCheckout(action: string, body: any, ctx: Ctx): Promise<any>
       const p = claimed?.[0];
       if (!p) return { success: false, error: "Only completed payments that haven't been paid out can be refunded." };
       try {
+        // Held payments may already be partly sent to recipients: pull that back first
+        await reverseHeldTransfers(db, p);
         const refund = await stripe("POST", "refunds", {
           payment_intent: p.stripe_payment_intent_id,
           reason: ["duplicate", "fraudulent", "requested_by_customer"].includes(body.reason) ? body.reason : "requested_by_customer",
